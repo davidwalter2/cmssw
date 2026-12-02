@@ -7,7 +7,7 @@
 # reco::Muon, PF candidates, jets or trigger objects. Hence:
 #   * the Muon table has one row per AlCaReco track (all muon tracks by the
 #     skim's selection) and the columns of the MiniAOD NanoAOD's Muon table
-#     that the track determines: kinematics (muon mass and pdgId), ptErr,
+#     that the track determines: kinematics (and the muon pdgId; no mass column), ptErr,
 #     tightCharge, impact parameters (pat::Muon definitions), the beam-spot
 #     constrained pT, hit counts, quality, algorithm, the track covariance
 #     elements, and all CVH columns (cvh*, in MC also cvhideal*, and the
@@ -44,6 +44,8 @@
 # For the ALCARECO of WMass/cmssw#54 (trigger objects, relinked muons, MiniAOD
 # generator record), the customise nanoAOD_alcarecoWMass<skim>[Calib], see
 # _wmassAlcareco.
+# For the J/psi + X candidates of the #54 TkAlJpsiX (B+ -> J/psi K+), the customise
+# alcareco_jpsix_nano_cff.nanoAOD_alcarecoWMassTkAlJpsiX[Calib|JpsiConstrained].
 # For the MuKPiGun gun ALCARECO (MC, table named Track), see nanoAOD_alcarecoGun:
 #   cmsDriver.py NANO -s NANO:PhysicsTools/NanoAOD/alcareco_nano_cff.alcarecoNanoSequenceMC \
 #       --customise PhysicsTools/NanoAOD/alcareco_nano_cff.nanoAOD_alcareco{MuGun,PiGun,KGun,PGun} ...
@@ -101,19 +103,17 @@ def _muonExtVar(name, src):
 
 _v = _muons.muonTable.variables
 _e = _muons.muonTable.externalVariables
-muonTable = cms.EDProducer("SimpleTrackFlatTableProducer",
-    src = _tracks,
-    cut = cms.string(""),
-    name = cms.string("Muon"),
-    doc = cms.string("AlCaReco muon tracks (ALCARECO%s)" % _DEFAULT_SKIM),
-    singleton = cms.bool(False),
-    extension = cms.bool(False),
-    variables = cms.PSet(
+
+
+def _trackTableVariables(**speciesVars):
+    """The columns of the MiniAOD NanoAOD's Muon table that a track determines, for a
+    table on reco::Tracks; `speciesVars` (the pdgId of a species
+    hypothesis) follow phi."""
+    return cms.PSet(
         pt = _v.pt.clone(),
         eta = _v.eta.clone(),
         phi = _v.phi.clone(),
-        mass = _muonVar("mass", "0.1056583755"),
-        pdgId = _muonVar("pdgId", "-13*charge"),
+        **speciesVars,
         charge = _v.charge.clone(),
         ptErr = _muonVar("ptErr", "ptError()"),
         tightCharge = _muonVar("tightCharge", "?(ptError()/pt() < 0.2)?2:0"),
@@ -126,6 +126,18 @@ muonTable = cms.EDProducer("SimpleTrackFlatTableProducer",
         VXBS_Cov00 = _muonVar("VXBS_Cov00", "covariance(0,0)"),
         VXBS_Cov03 = _muonVar("VXBS_Cov03", "covariance(0,3)"),
         VXBS_Cov33 = _muonVar("VXBS_Cov33", "covariance(3,3)"),
+    )
+
+
+muonTable = cms.EDProducer("SimpleTrackFlatTableProducer",
+    src = _tracks,
+    cut = cms.string(""),
+    name = cms.string("Muon"),
+    doc = cms.string("AlCaReco muon tracks (ALCARECO%s)" % _DEFAULT_SKIM),
+    singleton = cms.bool(False),
+    extension = cms.bool(False),
+    variables = _trackTableVariables(
+        pdgId = _muonVar("pdgId", "-13*charge"),
     ),
     externalVariables = cms.PSet(
         dxy = ExtVar(cms.InputTag("muonIP:dxy"), float, doc=_v.dxy.doc.value(), precision=_v.dxy.precision.value()),
@@ -266,12 +278,18 @@ alcarecoNanoTaskMC = cms.Task(
 )
 alcarecoNanoSequenceMC = cms.Sequence(alcarecoNanoTaskMC)
 
+def _isMC(process):
+    """MC runs alcarecoNanoSequenceMC, the only sequence with the generator weights
+    (the ideal-geometry refit is not in every MC customisation)."""
+    return process.nanoAOD_step.contains(process.genWeightsTable)
+
+
 _trackConsumers = ("trackrefit", "trackrefitideal", "muonIP", "muonBSConstrain", "muonTable",
                    "muonCvhIdealTable", "muonExternalVecVarsTable", "muonExternalVecVarsMCTable", "muonCands",
                    "cvhGenMatch", "cvhIdealGenMatch")
 
 
-def nanoAOD_alcareco(process, skim, calib=False, alcareco="central"):
+def nanoAOD_alcareco(process, skim, calib=False, alcareco="central", muonCvh=True):
     """Run on the tracks of the AlCaReco skim `skim` (ALCARECO<skim>).
 
     calib=True (TkAlJpsiMuMu only): add the content from which the module-level
@@ -280,7 +298,10 @@ def nanoAOD_alcareco(process, skim, calib=False, alcareco="central"):
 
     alcareco: the ALCARECO it reads, "central" (the central Run 2 UL ALCARECO) or
     "wmass" (that of WMass/cmssw#54, with the trigger content, the relinked
-    muons and the MiniAOD generator record, see _wmassAlcareco)."""
+    muons and the MiniAOD generator record, see _wmassAlcareco).
+
+    muonCvh=False ("wmass", skims with relinked muons): the Muon table without the
+    single-track CVH refits."""
     if alcareco not in ("central", "wmass"):
         raise RuntimeError("nanoAOD_alcareco: unknown alcareco %r (expected central or wmass)" % alcareco)
     for label in _trackConsumers:
@@ -298,7 +319,7 @@ def nanoAOD_alcareco(process, skim, calib=False, alcareco="central"):
         process.dimuonTable = _calibDimuonTable.clone()
         process.dimuonVecVarsTable = _calibDimuonVecVarsTable.clone()
         process.cvhParmCatalogTable = _calibParmCatalogTable.clone()
-        isMC = process.nanoAOD_step.contains(process.trackrefitideal)
+        isMC = _isMC(process)
         task = process.alcarecoNanoTaskMC if isMC else process.alcarecoNanoTask
         task.add(process.dimuonCandidates, process.trackrefitdimuon, process.dimuonTable,
                  process.dimuonVecVarsTable)
@@ -312,7 +333,7 @@ def nanoAOD_alcareco(process, skim, calib=False, alcareco="central"):
             from PhysicsTools.NanoAOD.nano_cff import _cvhCopyRefitSetup
             _cvhCopyRefitSetup(process, "trackrefitdimuon", 423456789)
     if alcareco == "wmass":
-        _wmassAlcareco(process, skim)
+        _wmassAlcareco(process, skim, muonCvh)
     return process
 
 
@@ -360,7 +381,7 @@ from PhysicsTools.NanoAOD.triggerObjects_cff import l1bits as _l1bits
 from PhysicsTools.NanoAOD.genparticles_cff import genIso as _genIso
 
 # the skims whose ALCARECO keeps the relinked muons of their tracks
-_RELINKED_MUONS = ("TkAlJpsiMuMu",)
+_RELINKED_MUONS = ("TkAlJpsiMuMu", "TkAlJpsiX")
 
 # PATMuonProducer on the relinked muons, without the PF candidate (and its ECAL
 # energy), gen match, MET corrections and muon timing, whose inputs are not in
@@ -382,9 +403,10 @@ _alcarecoMuonBSConstrain = _muons.muonBSConstrain.clone(src = "alcarecoPatMuons"
                                                      vertices = cms.InputTag("offlinePrimaryVertices"))
 
 # The MiniAOD table without the columns from PF candidates (mini-isolation and
-# the isolation IDs built on it), jets and the lepton MVAs
+# the isolation IDs built on it), jets and the lepton MVAs, and without the mass
+# (a constant of the species, rounded by its precision; pdgId gives the species)
 _NO_ALCARECO_VARS = ("miniPFRelIso_chg", "miniPFRelIso_all", "miniIsoId", "multiIsoId", "puppiIsoId",
-                     "jetRelIso", "jetPtRelv2", "jetDF", "jetNDauCharged", "mvaMuID", "mvaMuID_WP")
+                     "jetRelIso", "jetPtRelv2", "jetDF", "jetNDauCharged", "mvaMuID", "mvaMuID_WP", "mass")
 _ALCARECO_EXT_VARS = ("bsConstrainedPt", "bsConstrainedPtErr", "bsConstrainedChi2")
 _alcarecoPatMuonTable = _muons.muonTable.clone(
     src = "alcarecoPatMuons",
@@ -426,9 +448,22 @@ def _useStoredBeamSpot(process, task):
     _replace(process, task, "offlineBeamSpot", None)
 
 
-def _muonTablesFromMuons(process, task, isMC, muons):
-    """The Muon table of the MiniAOD NanoAOD, on the relinked muons `muons`."""
+def _muonTablesFromMuons(process, task, isMC, muons, cvh=True):
+    """The Muon table of the MiniAOD NanoAOD, on the relinked muons `muons`; with
+    cvh=False without the CVH refits."""
     _replace(process, task, "alcarecoPatMuons", _alcarecoPatMuons.clone(muonSource = muons))
+    if not cvh:
+        for label in ("trackrefit", "trackrefitideal", "mergedGlobalIdxs", "muonIP", "muonCands",
+                      "muonCvhIdealTable", "muonExternalVecVarsTable", "muonExternalVecVarsMCTable",
+                      "cvhGenMatch", "cvhIdealGenMatch"):
+            _replace(process, task, label, None)
+        _replace(process, task, "muonBSConstrain", _alcarecoMuonBSConstrain.clone())
+        _replace(process, task, "muonTable", _alcarecoPatMuonTable.clone(
+            doc = "AlCaReco muons (%s): the muons of the selected tracks" % muons))
+        if isMC:
+            _replace(process, task, "muonsMCMatchForTable", _alcarecoPatMuonsMCMatch.clone())
+            _replace(process, task, "muonMCTable", _alcarecoPatMuonMCTable.clone())
+        return
     _replace(process, task, "tracksfrommuons", _alcarecoMuonTracks.clone())
     for label in ("trackrefit", "trackrefitideal"):
         if hasattr(process, label):
@@ -464,8 +499,8 @@ def _prunedGenParticles(process, task):
     process.genParticleTable.externalVariables = _genParticleTable.externalVariables.clone()
 
 
-def _wmassAlcareco(process, skim):
-    isMC = process.nanoAOD_step.contains(process.trackrefitideal)
+def _wmassAlcareco(process, skim, muonCvh=True):
+    isMC = _isMC(process)
     task = process.alcarecoNanoTaskMC if isMC else process.alcarecoNanoTask
     _useStoredBeamSpot(process, task)
     _replace(process, task, "unpackedPatTrigger", _unpackedPatTrigger.clone())
@@ -475,7 +510,7 @@ def _wmassAlcareco(process, skim):
     _replace(process, task, "l1MuonTable", l1MuonTable.clone())
     _replace(process, task, "l1bits", _l1bits.clone())
     if skim in _RELINKED_MUONS:
-        _muonTablesFromMuons(process, task, isMC, "ALCARECO%sMuons" % skim)
+        _muonTablesFromMuons(process, task, isMC, "ALCARECO%sMuons" % skim, muonCvh)
     if isMC:
         process.puTable.src = "slimmedAddPileupInfo"
         _replace(process, task, "genFilterTable", None)
@@ -500,7 +535,7 @@ def nanoAOD_alcarecoL1Stages(process):
     if not hasattr(process, "l1MuonTable") or not process.nanoAOD_step.contains(process.l1MuonTable):
         raise RuntimeError("nanoAOD_alcarecoL1Stages requires a preceding WMass ALCARECO customization")
     from PhysicsTools.NanoAOD.alcareco_l1_cff import l1AlgorithmStages
-    isMC = process.nanoAOD_step.contains(process.trackrefitideal)
+    isMC = _isMC(process)
     task = process.alcarecoNanoTaskMC if isMC else process.alcarecoNanoTask
     _replace(process, task, "l1AlgorithmStagesTable", l1AlgorithmStages.clone())
     return process
@@ -517,6 +552,14 @@ def nanoAOD_alcarecoFullGen(process):
     return process
 
 
+# --- the TkAlJpsiX ALCARECO of WMass/cmssw#54: see alcareco_jpsix_nano_cff ----------
+
+
+def _isJpsiX(process):
+    # the Track table that only the TkAlJpsiX customise (alcareco_jpsix_nano_cff) makes
+    return hasattr(process, "jpsiXTrackTable")
+
+
 # --- single-particle gun ALCARECO (MuKPiGun UL16, WMass/WMassNanoProduction#38) --
 # The gun ALCARECO keeps the tracks matched to the gun particles (dR < 0.3) as
 # genMatchedTracks, with their extras, hits and clusters: about 12 tracks per
@@ -526,15 +569,15 @@ def nanoAOD_alcarecoFullGen(process):
 # CVH directions with no relative-pT cut. The generator record is the gun pair,
 # and the pileup summary is slimmedAddPileupInfo.
 # Per species: the refit's particle (mass and, for hadrons, the nuclear-elastic
-# family), the gen match and the table's mass and pdgId. The table is named
+# family), the gen match and the table's pdgId. The table is named
 # Track, since it holds pions and kaons too.
 _GUN_TRACKS = "genMatchedTracks"
 _GUN_SPECIES = {
-    # species: (refit particle, |pdgId|, sign of pdgId for a positive charge, mass, candidate type)
-    "MuGun": ("mu", 13, -1, "0.1056583755", "mu+"),
-    "PiGun": ("pi", 211, 1, "0.13957039", "pi+"),
-    "KGun": ("kaon", 321, 1, "0.493677", "K+"),
-    "PGun": ("proton", 2212, 1, "0.93827208943", "p+"),
+    # species: (refit particle, |pdgId|, sign of pdgId for a positive charge, candidate type)
+    "MuGun": ("mu", 13, -1, "mu+"),
+    "PiGun": ("pi", 211, 1, "pi+"),
+    "KGun": ("kaon", 321, 1, "K+"),
+    "PGun": ("proton", 2212, 1, "p+"),
 }
 
 
@@ -544,9 +587,9 @@ def nanoAOD_alcarecoGun(process, species):
     if species not in _GUN_SPECIES:
         raise RuntimeError("nanoAOD_alcarecoGun: unknown species %r (expected one of %s)"
                            % (species, ", ".join(sorted(_GUN_SPECIES))))
-    if not process.nanoAOD_step.contains(process.trackrefitideal):
+    if not _isMC(process):
         raise RuntimeError("nanoAOD_alcarecoGun: the gun ALCARECO is MC, use alcarecoNanoSequenceMC")
-    particle, pdgId, sign, mass, candType = _GUN_SPECIES[species]
+    particle, pdgId, sign, candType = _GUN_SPECIES[species]
     tracks = cms.InputTag(_GUN_TRACKS)
     doc = "tracks matched to the %s gun particles (%s), all of the cone" % (species, _GUN_TRACKS)
     for label in _trackConsumers:
@@ -561,8 +604,6 @@ def nanoAOD_alcarecoGun(process, species):
     for label in ("muonTable", "muonExternalVecVarsTable", "muonExternalVecVarsMCTable"):
         if hasattr(process, label):
             getattr(process, label).doc = doc
-    process.muonTable.variables.mass.expr = mass
-    process.muonTable.variables.mass.doc = "%s mass" % particle
     process.muonTable.variables.pdgId.expr = "%d*charge" % (sign * pdgId)
     process.muonTable.variables.pdgId.doc = "PDG code of the gun species, signed by the track charge"
     process.muonCands.particleType = candType
@@ -600,7 +641,7 @@ def nanoAOD_alcarecoPGun(process):
 
 
 def _isGun(process):
-    return process.trackrefit.src.getModuleLabel() == _GUN_TRACKS
+    return hasattr(process, "trackrefit") and process.trackrefit.src.getModuleLabel() == _GUN_TRACKS
 
 
 def nanoAOD_customizeCommon(process):
@@ -611,12 +652,13 @@ def nanoAOD_customizeCommon(process):
     full-precision gen leptons of the MiniAOD NanoAOD (nanoGenWmassCustomize).
     MC is the sequence alcarecoNanoSequenceMC, which runs the ideal-geometry
     refit. For the gun ALCARECO, the gun particles (pions and kaons too) get
-    full-precision pt, eta and phi as well."""
+    full-precision pt, eta and phi as well, and so does every particle of the
+    TkAlJpsiX GenPart (the legs' generator match, redone offline)."""
     from PhysicsTools.NanoAOD.nano_cff import setup3DFieldForRefit, customizeGenLeptonPrecision
-    isMC = process.nanoAOD_step.contains(process.trackrefitideal)
+    isMC = _isMC(process)
     if isMC:
         process = customizeGenLeptonPrecision(process)
-        if _isGun(process):
+        if _isGun(process) or _isJpsiX(process):
             for var in ("pt", "eta", "phi"):
                 getattr(process.genParticleTable.variables, var).precision = cms.string("-1")
     return setup3DFieldForRefit(process, useScalarPot3D=not isMC)

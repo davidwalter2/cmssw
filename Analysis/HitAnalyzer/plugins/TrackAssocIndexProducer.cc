@@ -7,6 +7,10 @@
 // NanoAOD carries no EDM refs, so the association is only preservable as an
 // integer column, e.g. Muon_<x>[Track_muonIdx[i]].
 //
+// Track->Muon with `patMuonSrc` set (the pat::Muons a Muon table is made from, which
+// PAT reorders by pT): the index is the row of the pat::Muon whose originalObjectRef
+// is the associated muon (-1 if none), so that it addresses that table.
+//
 // Templated on the association target so one implementation serves both links;
 // concrete typedefs + DEFINE_FWK_MODULE are at the bottom.
 //
@@ -32,6 +36,8 @@
 #include "DataFormats/Common/interface/ValueMap.h"
 #include "DataFormats/MuonReco/interface/Muon.h"
 #include "DataFormats/MuonReco/interface/MuonFwd.h"
+#include "DataFormats/PatCandidates/interface/Muon.h"
+#include "DataFormats/Common/interface/View.h"
 #include "DataFormats/TrackReco/interface/Track.h"
 #include "DataFormats/TrackReco/interface/TrackFwd.h"
 #include "DataFormats/VertexReco/interface/Vertex.h"
@@ -54,7 +60,11 @@ public:
         assocToken_(consumes<edm::Association<TColl>>(cfg.getParameter<edm::InputTag>("association"))),
         origIndexTag_(cfg.getParameter<edm::InputTag>("originalIndex")),
         pvSrcTag_(cfg.getParameter<edm::InputTag>("pvSrc")),
-        useBridge_(!origIndexTag_.label().empty() && !pvSrcTag_.label().empty()) {
+        useBridge_(!origIndexTag_.label().empty() && !pvSrcTag_.label().empty()),
+        patMuonSrc_(cfg.existsAs<edm::InputTag>("patMuonSrc") ? cfg.getParameter<edm::InputTag>("patMuonSrc")
+                                                               : edm::InputTag()) {
+    if (!patMuonSrc_.label().empty())
+      patMuonToken_ = consumes<edm::View<pat::Muon>>(patMuonSrc_);
     if (useBridge_) {
       origIndexToken_ = consumes<edm::ValueMap<unsigned int>>(origIndexTag_);
       pvToken_ = consumes<reco::VertexCollection>(pvSrcTag_);
@@ -76,10 +86,30 @@ public:
     // actually contains our product; otherwise the originalIndex bridge below
     // (Track->PV) closes the gap and, absent that, every index stays -1.
     if (assocH->contains(trackH.id())) {
+      // target key -> row of the pat::Muon made from it (patMuonSrc), when set
+      std::unordered_map<unsigned int, int> patRow;
+      edm::ProductID patOf;
+      const bool toPat = !patMuonSrc_.label().empty();
+      if (toPat) {
+        edm::Handle<edm::View<pat::Muon>> patH;
+        iEvent.getByToken(patMuonToken_, patH);
+        for (size_t i = 0; i < patH->size(); ++i) {
+          const edm::Ptr<reco::Candidate>& o = (*patH)[i].originalObjectRef();
+          if (o.isNull()) continue;
+          patOf = o.id();
+          patRow.emplace(static_cast<unsigned int>(o.key()), static_cast<int>(i));
+        }
+      }
       for (size_t i = 0; i < trackH->size(); ++i) {
         const reco::TrackRef tref(trackH, i);
         const edm::Ref<TColl> target = (*assocH)[tref];
-        if (target.isNonnull()) idx[i] = static_cast<int>(target.key());
+        if (target.isNull()) continue;
+        if (!toPat) {
+          idx[i] = static_cast<int>(target.key());
+        } else if (target.id() == patOf) {
+          const auto it = patRow.find(static_cast<unsigned int>(target.key()));
+          idx[i] = it == patRow.end() ? -1 : it->second;
+        }
       }
     } else if (useBridge_) {
       bridgeViaOriginalIndex(iEvent, trackH, idx);
@@ -130,6 +160,8 @@ private:
   const edm::InputTag origIndexTag_;
   const edm::InputTag pvSrcTag_;
   const bool useBridge_;
+  const edm::InputTag patMuonSrc_;
+  edm::EDGetTokenT<edm::View<pat::Muon>> patMuonToken_;
   edm::EDGetTokenT<edm::ValueMap<unsigned int>> origIndexToken_;
   edm::EDGetTokenT<reco::VertexCollection> pvToken_;
   edm::EDPutTokenT<edm::ValueMap<int>> put_;

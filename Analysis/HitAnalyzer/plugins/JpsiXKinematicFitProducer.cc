@@ -24,9 +24,21 @@
 // producer (CandidateLeafTrackProducer) emits parallel `candIdx` / `leafIdx`
 // vectors. So refit track j belongs to candidate candIdx[j], leaf leafIdx[j] --
 // and we assemble, per candidate, the refit track for each leaf position in the
-// SAME canonical leaf ordering `collectLeaves` produces here. A leg with
+// SAME canonical leaf ordering `collectLegs` produces. A leg with
 // refitOk = 0 (or no refit at all) uses its raw track; `nLegsRefit` counts how
 // many legs were substituted.
+//
+// Refit-track mapping by TRACK (`refitSources`), for refits that are not per
+// candidate: a single-track maker run on a collection of distinct tracks (the
+// NanoAOD's Muon and Kaon tables) emits a `refit` TrackCollection 1:1 with its
+// input tracks `inputTracks`, which are value copies of the leg tracks. A leg is
+// matched to its input track by the TrackExtraRef (a value copy keeps it), and
+// takes the refit at the same index if its refitOk = 1. So the fit uses exactly
+// the refits stored in those tables. A source serves one kind of leg (`legs`):
+// "jpsi", the leaves of daughter(0), or "bachelor", the direct leaf daughters --
+// a track can be a muon leg of one candidate and the bachelor of another, and
+// each role takes the refit with its own mass hypothesis. The leaf-keyed sources
+// take precedence.
 //
 // Modes (`jpsiConstraint`), kept for A/B on the constraint placement:
 //   "inFit"    -- Bmm5: apply the J/psi mass constraint inside the mother fit.
@@ -38,6 +50,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -47,8 +60,9 @@
 #include "DataFormats/Candidate/interface/VertexCompositeCandidateFwd.h"
 #include "DataFormats/Common/interface/Handle.h"
 #include "DataFormats/Common/interface/ValueMap.h"
+#include "DataFormats/Provenance/interface/ProductID.h"
 #include "DataFormats/BeamSpot/interface/BeamSpot.h"
-#include "DataFormats/RecoCandidate/interface/RecoChargedCandidate.h"
+#include "Analysis/HitAnalyzer/interface/CandidateLegTrack.h"
 #include "DataFormats/TrackReco/interface/Track.h"
 #include "DataFormats/TrackReco/interface/TrackFwd.h"
 #include "DataFormats/VertexReco/interface/Vertex.h"
@@ -64,6 +78,7 @@
 #include "FWCore/Framework/interface/stream/EDProducer.h"
 #include "FWCore/MessageLogger/interface/MessageLogger.h"
 #include "FWCore/ParameterSet/interface/ParameterSet.h"
+#include "FWCore/Utilities/interface/Exception.h"
 #include "FWCore/Utilities/interface/InputTag.h"
 
 #include "TrackingTools/TransientTrack/interface/TransientTrack.h"
@@ -99,21 +114,6 @@ double massForPdgId(int pdgid) {
     case 2212: return 0.9382720813;  // p
     default: return kMuonMass;
   }
-}
-
-// Leaf tracks of a candidate node, depth-first. Mirrors the decomposition the
-// CVH maker (and CandidateLeafTrackProducer's leafIdx) use: a composite daughter
-// recurses, a leaf yields its track.
-void collectLeaves(const reco::Candidate* c,
-                   std::vector<const reco::RecoChargedCandidate*>& out) {
-  if (c == nullptr) return;
-  const auto* rcc = dynamic_cast<const reco::RecoChargedCandidate*>(c);
-  if (rcc != nullptr) {
-    out.push_back(rcc);
-    return;
-  }
-  for (size_t i = 0; i < c->numberOfDaughters(); ++i)
-    collectLeaves(c->daughter(i), out);
 }
 
 // A gen particle whose PDG id carries a b (anti)quark: for mesons the b sits
@@ -218,6 +218,15 @@ struct RefitLegTokens {
   edm::EDGetTokenT<std::vector<int>> leafIdx;
 };
 
+// One refit source by track: a single-track maker's refit collection + refitOk
+// map, 1:1 with its input tracks, matched to the legs by the TrackExtraRef.
+struct RefitSourceTokens {
+  bool jpsiLegs;  // "jpsi": the leaves of daughter(0); "bachelor": the direct leaf daughters
+  edm::EDGetTokenT<reco::TrackCollection> tracks;
+  edm::EDGetTokenT<edm::ValueMap<int>> refitOk;
+  edm::EDGetTokenT<reco::TrackCollection> inputTracks;
+};
+
 // Per-candidate fit result for one arm.
 struct ArmOut {
   float mass = -99.f, massErr = -99.f, pt = -99.f, eta = -99.f, phi = -99.f;
@@ -266,6 +275,7 @@ private:
   const edm::EDGetTokenT<reco::VertexCompositeCandidateCollection> candToken_;
   const edm::ESGetToken<TransientTrackBuilder, TransientTrackRecord> ttbToken_;
   std::vector<RefitLegTokens> refitLegs_;
+  std::vector<RefitSourceTokens> refitSources_;
   edm::EDGetTokenT<reco::BeamSpot> bsToken_;
   edm::EDGetTokenT<reco::VertexCollection> pvToken_;
   edm::EDGetTokenT<edm::View<reco::GenParticle>> genToken_;
@@ -345,7 +355,9 @@ JpsiXKinematicFitProducer::JpsiXKinematicFitProducer(const edm::ParameterSet& cf
     : candToken_(consumes<reco::VertexCompositeCandidateCollection>(
           cfg.getParameter<edm::InputTag>("src"))),
       ttbToken_(esConsumes(edm::ESInputTag("", "TransientTrackBuilder"))),
-      useRefitTracks_(!cfg.getParameter<std::vector<edm::ParameterSet>>("refitLegs").empty()),
+      useRefitTracks_(!cfg.getParameter<std::vector<edm::ParameterSet>>("refitLegs").empty() ||
+                      (cfg.existsAs<std::vector<edm::ParameterSet>>("refitSources") &&
+                       !cfg.getParameter<std::vector<edm::ParameterSet>>("refitSources").empty())),
       useBeamSpot_(!cfg.getParameter<edm::InputTag>("beamSpot").label().empty()),
       usePV_(!cfg.getParameter<edm::InputTag>("primaryVertices").label().empty()),
       haveGen_(!cfg.getParameter<edm::InputTag>("genParticles").label().empty()),
@@ -367,6 +379,18 @@ JpsiXKinematicFitProducer::JpsiXKinematicFitProducer(const edm::ParameterSet& cf
     t.leafIdx = consumes<std::vector<int>>(leg.getParameter<edm::InputTag>("leafIdx"));
     refitLegs_.push_back(t);
   }
+  if (cfg.existsAs<std::vector<edm::ParameterSet>>("refitSources"))
+    for (const auto& src : cfg.getParameter<std::vector<edm::ParameterSet>>("refitSources")) {
+      RefitSourceTokens t;
+      const std::string legs = src.getParameter<std::string>("legs");
+      if (legs != "jpsi" && legs != "bachelor")
+        throw cms::Exception("Configuration") << "refitSources legs must be jpsi|bachelor, got '" << legs << "'";
+      t.jpsiLegs = (legs == "jpsi");
+      t.tracks = consumes<reco::TrackCollection>(src.getParameter<edm::InputTag>("tracks"));
+      t.refitOk = consumes<edm::ValueMap<int>>(src.getParameter<edm::InputTag>("refitOk"));
+      t.inputTracks = consumes<reco::TrackCollection>(src.getParameter<edm::InputTag>("inputTracks"));
+      refitSources_.push_back(t);
+    }
   if (useBeamSpot_)
     bsToken_ = consumes<reco::BeamSpot>(cfg.getParameter<edm::InputTag>("beamSpot"));
   if (usePV_)
@@ -444,6 +468,26 @@ void JpsiXKinematicFitProducer::produce(edm::Event& iEvent, const edm::EventSetu
     }
   }
 
+  // The refits by track, per leg role (0: bachelor, 1: jpsi): TrackExtra key ->
+  // refit track (only refitOk = 1).
+  std::array<std::map<std::pair<edm::ProductID, reco::TrackExtraRef::key_type>, const reco::Track*>, 2> refitByExtra;
+  for (const auto& src : refitSources_) {
+    edm::Handle<reco::TrackCollection> trkH, inH;
+    edm::Handle<edm::ValueMap<int>> okH;
+    iEvent.getByToken(src.tracks, trkH);
+    iEvent.getByToken(src.refitOk, okH);
+    iEvent.getByToken(src.inputTracks, inH);
+    if (!trkH.isValid() || !okH.isValid() || !inH.isValid()) continue;
+    if (trkH->size() != inH->size())
+      throw cms::Exception("LogicError") << "JpsiXKinematicFitProducer: refitSources refit collection ("
+                                         << trkH->size() << ") not 1:1 with its input tracks (" << inH->size() << ")";
+    for (size_t j = 0; j < trkH->size(); ++j) {
+      if ((*okH)[reco::TrackRef(trkH, j)] != 1) continue;
+      const reco::TrackExtraRef& ex = (*inH)[j].extra();
+      if (ex.isNonnull()) refitByExtra[src.jpsiLegs][{ex.id(), ex.key()}] = &(*trkH)[j];
+    }
+  }
+
   // Sentinel-filled: one entry per input candidate, so a failed fit stays
   // visible as fitOk = 0 rather than vanishing from the collection.
   std::vector<float> rMass(n, -99.f), rMassErr(n, -99.f), rPt(n, -99.f), rEta(n, -99.f),
@@ -461,7 +505,7 @@ void JpsiXKinematicFitProducer::produce(edm::Event& iEvent, const edm::EventSetu
   std::vector<float> genBMass(n, -99.f), genBPt(n, -99.f), genBEta(n, -99.f),
       genBPhi(n, -99.f), genBDR(n, 9.9f);
   std::vector<int> genBPdgId(n, 0), genBIdx(n, -1);
-  // Per-leg generator match. Leg order is the canonical collectLeaves order,
+  // Per-leg generator match. Leg order is the canonical collectLegs order,
   // i.e. the same ordering that fills mu0/mu1/kaon TrackIdx downstream.
   std::array<std::vector<int>, 3> legGenIdx, legGenPdgId, legGenMotherPdgId;
   std::array<std::vector<float>, 3> legGenPt, legGenDR;
@@ -682,9 +726,16 @@ void JpsiXKinematicFitProducer::produce(edm::Event& iEvent, const edm::EventSetu
       }
     }
 
-    std::vector<const reco::RecoChargedCandidate*> leaves;
-    collectLeaves(&cand, leaves);
+    std::vector<const reco::Candidate*> leaves;
+    ana_hitanalyzer::collectLegs(&cand, leaves);
     if (leaves.size() < 3) continue;  // need a dimuon plus at least one bachelor
+    // the leg roles of the by-track refit sources (as CandidateLeafTrackProducer)
+    std::vector<const reco::Candidate*> jpsiLeaves, bachelors;
+    if (!refitSources_.empty()) {
+      if (cand.numberOfDaughters() > 0) ana_hitanalyzer::collectLegs(cand.daughter(0), jpsiLeaves);
+      for (size_t id = 0; id < cand.numberOfDaughters(); ++id)
+        if (ana_hitanalyzer::isLeg(cand.daughter(id))) bachelors.push_back(cand.daughter(id));
+    }
 
     // Raw per-leaf tracks (stage-1) and the refit substitution (leaf-keyed).
     std::vector<const reco::Track*> rawTrk, refTrk;
@@ -693,11 +744,22 @@ void JpsiXKinematicFitProducer::produce(edm::Event& iEvent, const edm::EventSetu
     int nRefit = 0;
     const auto& refMap = refitByCand[ic];
     for (size_t il = 0; il < leaves.size(); ++il) {
-      if (leaves[il]->track().isNull()) { badleg = true; break; }
-      const reco::Track* raw = &(*leaves[il]->track());
+      const reco::TrackRef legTrk = ana_hitanalyzer::legTrack(leaves[il]);
+      if (legTrk.isNull()) { badleg = true; break; }
+      const reco::Track* raw = &(*legTrk);
       rawTrk.push_back(raw);
       auto it = refMap.find(static_cast<int>(il));
-      if (it != refMap.end()) { refTrk.push_back(it->second); ++nRefit; }
+      const reco::Track* refit = it != refMap.end() ? it->second : nullptr;
+      if (refit == nullptr && raw->extra().isNonnull()) {
+        const bool isJpsiLeg = std::find(jpsiLeaves.begin(), jpsiLeaves.end(), leaves[il]) != jpsiLeaves.end();
+        const bool isBachelor = std::find(bachelors.begin(), bachelors.end(), leaves[il]) != bachelors.end();
+        if (isJpsiLeg || isBachelor) {
+          const auto& byExtra = refitByExtra[isJpsiLeg];
+          auto jt = byExtra.find({raw->extra().id(), raw->extra().key()});
+          if (jt != byExtra.end()) refit = jt->second;
+        }
+      }
+      if (refit != nullptr) { refTrk.push_back(refit); ++nRefit; }
       else refTrk.push_back(raw);
       masses.push_back(massForPdgId(leaves[il]->pdgId()));
     }
@@ -710,7 +772,7 @@ void JpsiXKinematicFitProducer::produce(edm::Event& iEvent, const edm::EventSetu
       matched.reserve(3);
       const size_t nLeg = std::min<size_t>(3, leaves.size());
       for (size_t il = 0; il < nLeg; ++il) {
-        const reco::RecoChargedCandidate& leg = *leaves[il];
+        const reco::Candidate& leg = *leaves[il];
         const reco::GenParticle* best = nullptr;
         int bestIdx = -1;
         double bestDR = 1e9;

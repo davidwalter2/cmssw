@@ -119,6 +119,8 @@ private:
   bool emitRefitTracks_ = false;
   edm::EDPutTokenT<reco::TrackCollection> outputRefitTracks_;
   edm::EDPutTokenT<edm::ValueMap<int>> outputRefitOk_;
+  // refitOk keyed like corPt (to the muons of the association, or the input tracks)
+  edm::EDPutTokenT<edm::ValueMap<int>> outputKeyedRefitOk_;
   // TRACK-keyed twins of globalIdxs/jacRef/momCov.
   //
   // The maps above are keyed to the pat::Muon association and are written
@@ -599,6 +601,7 @@ ResidualGlobalCorrectionMakerG4e::ResidualGlobalCorrectionMakerG4e(const edm::Pa
   if (emitRefitTracks_) {
     outputRefitTracks_ = produces<reco::TrackCollection>("refit");
     outputRefitOk_ = produces<edm::ValueMap<int>>("refitOk");
+    outputKeyedRefitOk_ = produces<edm::ValueMap<int>>("keyedRefitOk");
   }
 }
 
@@ -1013,6 +1016,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
   std::vector<float> corDzV;
   std::vector<float> edmvalV;
   std::vector<int> nValidHitsV;
+  std::vector<int> keyedRefitOkV;
   std::vector<int> nValidPixelHitsV;
 
   std::vector<std::vector<int>> globalidxsV;
@@ -1055,6 +1059,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
     corDzV.assign(nkeyed, -99.);
     edmvalV.assign(nkeyed, -99.);
     nValidHitsV.assign(nkeyed, -99);
+    keyedRefitOkV.assign(nkeyed, 0);
     nValidPixelHitsV.assign(nkeyed, -99);
     globalidxsV.assign(nkeyed, std::vector<int>());
     jacRefV.assign(nkeyed, std::vector<float>());
@@ -1875,6 +1880,13 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
     auto runHypothesis = [&](int effSeedSign) -> std::pair<bool, double> {
     // reset the mutable reference state to the seed and apply this attempt's charge
     refFts = refFtsSeed;
+    // and the emitted track to the input copy with refitOk = 0: an attempt that
+    // wins but cannot emit (covariance or ptErr guard) must not leave the track
+    // and refitOk of an earlier attempt next to its own corrected momentum
+    if (emitRefitTracks_) {
+      refitTracksV[itrack] = (*trackOrigH)[itrack];
+      refitOkV[itrack] = 0;
+    }
     refFts[6] = effSeedSign * track.charge();
     const std::string g4PartName = ana_hitanalyzer::g4ParticleName(trackParticleName_, effSeedSign * track.charge());
 
@@ -6381,6 +6393,8 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
       corDxyV[outidx] = refParms[3];
       corDzV[outidx] = refParms[4];
       edmvalV[outidx] = edmval;
+      if (emitRefitTracks_)
+        keyedRefitOkV[outidx] = refitOkV[itrack];
       nValidHitsV[outidx] = nvalid;
       nValidPixelHitsV[outidx] = nvalidpixel;
 
@@ -6463,6 +6477,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
   edm::ValueMap<float> corDxyMap;
   edm::ValueMap<float> corDzMap;
   edm::ValueMap<float> edmvalMap;
+  edm::ValueMap<int> keyedRefitOkMap;
   edm::ValueMap<int> nValidHitsMap;
   edm::ValueMap<int> nValidPixelHitsMap;
 
@@ -6501,6 +6516,12 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
     edm::ValueMap<float>::Filler edmvalMapFiller(edmvalMap);
     edmvalMapFiller.insert(keys, std::make_move_iterator(edmvalV.begin()), std::make_move_iterator(edmvalV.end()));
     edmvalMapFiller.fill();
+
+    if (emitRefitTracks_) {
+      edm::ValueMap<int>::Filler f(keyedRefitOkMap);
+      f.insert(keys, keyedRefitOkV.begin(), keyedRefitOkV.end());
+      f.fill();
+    }
 
     edm::ValueMap<int>::Filler nValidHitsMapFiller(nValidHitsMap);
     nValidHitsMapFiller.insert(keys, std::make_move_iterator(nValidHitsV.begin()), std::make_move_iterator(nValidHitsV.end()));
@@ -6547,6 +6568,8 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
   iEvent.emplace(outputCorDxy_, std::move(corDxyMap));
   iEvent.emplace(outputCorDz_, std::move(corDzMap));
   iEvent.emplace(outputEdmval_, std::move(edmvalMap));
+  if (emitRefitTracks_)
+    iEvent.emplace(outputKeyedRefitOk_, std::move(keyedRefitOkMap));
   iEvent.emplace(outputNValidHits_, std::move(nValidHitsMap));
   iEvent.emplace(outputNValidPixelHits_, std::move(nValidPixelHitsMap));
 
