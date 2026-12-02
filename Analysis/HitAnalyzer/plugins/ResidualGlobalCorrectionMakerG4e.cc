@@ -176,6 +176,8 @@ private:
   mutable unsigned long long stepPrints_ = 0ULL;        // printouts emitted (rate limit)
   mutable unsigned long long fitChargeFlipAllowed_ = 0ULL;  // GN steps permitted to cross q/p=0 (high-p)
   mutable unsigned long long fitChargeHypTaken_ = 0ULL;  // tracks where the two-hyp fit kept the opposite charge
+  mutable unsigned long long fitUnscExport_ = 0ULL;      // fits with the gradient/Hessian from the unscattered pass
+  mutable unsigned long long fitFailUnscExport_ = 0ULL;  // fits without a gradient (unscattered pass failed), or lost in the redone iteration
 
   // Pixel hit-quality accounting (valid pixel hits entering the quality cut).
   mutable unsigned long long pixHitsSeen_ = 0ULL;
@@ -380,6 +382,8 @@ ResidualGlobalCorrectionMakerG4e::~ResidualGlobalCorrectionMakerG4e() {
               << "  backtrackevents[step]=" << stepBacktrackEvents_
               << "  chargeflip[allowed]=" << fitChargeFlipAllowed_
               << "  chargehyp[flipped]=" << fitChargeHypTaken_
+              << "  unscexport=" << fitUnscExport_
+              << "  fail[unscexport]=" << fitFailUnscExport_
               << std::endl;
     if (pixHitsSeen_ > 0ULL) {
       std::cout << "ResidualGlobalCorrectionMakerG4e pixel hit-quality summary"
@@ -565,6 +569,22 @@ ResidualGlobalCorrectionMakerG4e::ResidualGlobalCorrectionMakerG4e(const edm::Pa
     throw cms::Exception("Configuration")
         << "ResidualGlobalCorrectionMakerG4e: jacRefRows must be 3 or 5, got "
         << jacRefRows_;
+  }
+  // unscatteredExport replaces the chi2 gradient and Hessian of the global parameters. The
+  // resolution-parameter terms (doRes) are built from the localUpdate system after the
+  // loop and would be mixed into them.
+  if (unscatteredExport_ && doRes_) {
+    throw cms::Exception("Configuration")
+        << "ResidualGlobalCorrectionMakerG4e: unscatteredExport is not implemented together with doRes";
+  }
+  if (unscatteredExport_ && localUpdate_ && nIters_ < 2) {
+    throw cms::Exception("Configuration")
+        << "ResidualGlobalCorrectionMakerG4e: unscatteredExport needs nIters >= 2";
+  }
+  if (unscatteredExport_ && localUpdate_ && !fitFromSimParms_ && fillGradsFactored_ && !fillGrads_) {
+    throw cms::Exception("Configuration")
+        << "ResidualGlobalCorrectionMakerG4e: set fillGrads=True for single-track unscatteredExport. "
+        << "Only the two-track maker writes a factored Hessian.";
   }
   if (emitRefJacobian_) {
     outputTrkGlobalIdxs_ = produces<edm::ValueMap<std::vector<int>>>("trackGlobalIdxs");
@@ -858,6 +878,10 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
   // fitFromSimParms_ re-seeds every layer from the sim state, which needs
   // the per-layer states.
   const bool dolocalupdate = localUpdate_ || fitFromSimParms_;
+  // gradient and Hessian of the global parameters from one unscattered pass at the
+  // converged reference (see unscatteredExport_)
+  const bool dounscexport = unscatteredExport_ && localUpdate_ && !fitFromSimParms_ &&
+                            (fillGrads_ || fillGradsFactored_);
   
   const bool dores = doRes_;
 
@@ -1935,7 +1959,62 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
     double dErefIter = 0.;
     double maxFracLossIter = 0.;
 
-    for (unsigned int iiter=0; iiter<niters; ++iiter) {
+    // unscatteredExport. exportStage 0: the regular iterations. 1: the unscattered pass at
+    // the converged reference, entered after the last regular iteration; its gradient and
+    // Hessian are kept in gradUnsc / hessUnsc. 2: the last regular iteration redone from
+    // its own starting point (redo*), which rebuilds the localUpdate system so that every
+    // other output is exactly that of the fit without the export pass.
+    int exportStage = 0;
+    VectorXd gradUnsc;
+    MatrixXd hessUnsc;
+    unsigned int nparsUnsc = 0;
+    unsigned int redoIter = 0;
+    Matrix<double, 7, 1> redoRefFts;
+    std::vector<Matrix<double, 7, 1>> redoLayerStates;
+    VectorXd redoDxfull;
+    MatrixXd redoCovfull;
+    std::vector<double> redoCgfRprev;
+    double redoChisqvalold = 0.;
+    unsigned int redoNChargeFlipProtect = 0;
+    // A failed unscattered pass does not fail the fit (unscFailed: zero gradient and
+    // Hessian, see after the loop); the regular failure counters it went through are
+    // put back to their values before the pass.
+    bool unscFailed = false;
+    unsigned long long unscFailProp = 0ULL;
+    unsigned long long unscFailHitUpdate = 0ULL;
+    unsigned long long unscFailNaN = 0ULL;
+    // The reference the iterations start from, and whether any iteration has moved it. A
+    // frozen reference (fitFromGenParms) still goes through the cartesian <-> reference
+    // parameter round trip at the top of every iteration, which changes its last bits. The
+    // unscattered pass then starts from the starting reference itself, which makes its
+    // gradient and Hessian bit-identical to those of localUpdate = false.
+    const Matrix<double, 7, 1> refFtsStart = refFts;
+    bool refMoved = false;
+    // back to the last regular iteration: restore what it started from; the loop ++ then
+    // redoes iteration redoIter
+    auto redoLastIteration = [&](unsigned int &iiterref) {
+      refFts = redoRefFts;
+      layerStates = redoLayerStates;
+      dxfull = redoDxfull;
+      covfull = redoCovfull;
+      cgfRprev = redoCgfRprev;
+      chisqvalold = redoChisqvalold;
+      nChargeFlipProtect = redoNChargeFlipProtect;
+      exportStage = 2;
+      iiterref = redoIter - 1;
+    };
+    auto unscPassFailed = [&](unsigned int &iiterref) {
+      valid = true;
+      unscFailed = true;
+      fitFailProp_ = unscFailProp;
+      fitFailHitUpdate_ = unscFailHitUpdate;
+      fitFailNaN_ = unscFailNaN;
+      redoLastIteration(iiterref);
+    };
+
+    for (unsigned int iiter=0; iiter<niters || exportStage != 0; ++iiter) {
+      // the unscattered export pass linearises as localUpdate = false does
+      const bool lu = dolocalupdate && exportStage != 1;
       dErefIter = 0.;
       maxFracLossIter = 0.;
       // Linearization snapshot taken BEFORE the reference/layer-state update
@@ -1943,8 +2022,20 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
       // it and redo the iteration with a halved step.
       const Matrix<double, 7, 1> refFtsSnap = refFts;
       std::vector<Matrix<double, 7, 1>> layerStatesSnap;
-      if (stepBacktracking_) {
+      if (stepBacktracking_ || dounscexport) {
         layerStatesSnap = layerStates;
+      }
+      // Everything else this iteration takes over from the previous one, kept so that
+      // the last regular iteration can be redone after the unscattered pass.
+      VectorXd dxfullTop;
+      MatrixXd covfullTop;
+      std::vector<double> cgfRprevTop;
+      const double chisqvaloldTop = chisqvalold;
+      const unsigned int nChargeFlipProtectTop = nChargeFlipProtect;
+      if (dounscexport && exportStage == 0) {
+        dxfullTop = dxfull;
+        covfullTop = covfull;
+        cgfRprevTop = cgfRprev;
       }
       stepScaleApplied = 1.;
       if (debugprintout_) {
@@ -2231,6 +2322,9 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
         
         auto const& dxlocal = dxfull.head<5>();
 
+        if ((dxlocal.array() != 0.).any()) {
+          refMoved = true;
+        }
         
         if (dopca) {
           // position transformation from track-beamline pca to cartesian is non-linear so do it exactly
@@ -2267,6 +2361,11 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
           refFts[5] = pzupd;
           refFts[6] = charge;
         }
+      }
+
+      if (exportStage == 1 && !refMoved) {
+        // frozen reference: the unscattered pass starts from the starting reference itself
+        refFts = refFtsStart;
       }
       
       Matrix<double, 5, 5> ref2curvjac = dopca ? pca2curvJacobianD(refFts, field, *bsH) : Matrix<double, 5, 5>::Identity();
@@ -2480,8 +2579,9 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
           // copy of the schedule, or the propagator and the fit could disagree
           // about which estimator is running.
           const int cgfRefresh = cvhcgf::cgfQoPRefresh();
-          const bool refreshNow = (iiter == 0) ||
-                                  (cgfRefresh > 0 && (iiter % cgfRefresh) == 0);
+          // (the unscattered export pass uses the cached weights and never refreshes them)
+          const bool refreshNow = exportStage != 1 &&
+                                  ((iiter == 0) || (cgfRefresh > 0 && (iiter % cgfRefresh) == 0));
           if (!refreshNow && ihit < cgfCacheQ.size() && cgfCacheQ[ihit] > 0.) {
             g4prop->setCgfOverride(cgfCacheQ[ihit]);
           }
@@ -2556,7 +2656,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
 
         const Matrix<double, 5, 5> Qcurv = std::get<2>(propresult);
         // record the (possibly just-computed) block weight and score table
-        if (g4prop != nullptr && g4prop->cgfBlockValid()) {
+        if (exportStage != 1 && g4prop != nullptr && g4prop->cgfBlockValid()) {
           if (cgfCacheQ.size() <= ihit) {
             cgfCacheQ.resize(ihit + 1, -1.);
             cgfCacheSig.resize(ihit + 1, 0.);
@@ -2750,7 +2850,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
         }
         
         
-        if (dolocalupdate) {
+        if (lu) {
           if (iiter==0) {
             layerStates.push_back(updtsos);
           }
@@ -2836,12 +2936,12 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
         
         Matrix<double, 5, 5> Hp = Hm;
         
-        if (dolocalupdate) {
+        if (lu) {
           Hp = curv2localJacobianAltelossD(updtsos, field, surface, dEdxAtPlane, trackmass, dB);
         }
 
         Matrix<double, 5, 5> Q = Qcurv;
-        if (dolocalupdate) {
+        if (lu) {
           Q = Hm*Qcurv*Hm.transpose();
         }
         
@@ -2849,7 +2949,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
         
         Matrix<double, 5, 5> dQMS = dQMScurv;
         Matrix<double, 5, 5> dQI = dQIcurv;
-        if (dolocalupdate) {
+        if (lu) {
           dQMS = Hm*dQMScurv*Hm.transpose();
           dQI = Hm*dQIcurv*Hm.transpose();
         }
@@ -2885,7 +2985,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
           // track is refitted as if it had taken the kick T_b (kappa, xi) at
           // this block (validation of kinkinfv / kinkrespv).
           if (!kinkInjectBasis_.empty() && kinkInjectLayer_ >= 0 && int(ihit) == kinkInjectLayer_) {
-            const Matrix<double, 5, 5> Hk = dolocalupdate ? Hm : Matrix<double, 5, 5>::Identity();
+            const Matrix<double, 5, 5> Hk = lu ? Hm : Matrix<double, 5, 5>::Identity();
             const Matrix<double, 4, 1> kb(kinkInjectBasis_.data());
             dx0 += Hk * kinkBasisCurv(updtsos) * kb;
           }
@@ -3171,7 +3271,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
           }
           // ------------------------------------------------------------------
 
-          if (dolocalupdate) {
+          if (lu) {
             Ffull.block<nlocalcons, nlocalstateparms>(icons, fullstateidx) = -Hm*FdFm.leftCols<nlocalstateparms>();
             Ffull.block<nlocalcons, nlocalstateparms>(icons, fullstateidx + nlocalstateparms) = Hp;
             Jfull.block(icons, fullparmidx, nlocalcons, nlocalparms) = -Hm * dStateDparams;
@@ -3212,7 +3312,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
             }
             if (exportKinkResponse_) {
               pushKinkRec(resblockrng.size() - 1, updtsos,
-                          dolocalupdate ? Hm : Matrix<double, 5, 5>::Identity(), dQMScurv, 0,
+                          lu ? Hm : Matrix<double, 5, 5>::Identity(), dQMScurv, 0,
                           hit->isValid() ? int(ivalidhit) : -1, msrow0, int(msmoliidx.size()) - msrow0);
             }
           }
@@ -3323,7 +3423,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
                 continue;
               }
               Matrix<double, 5, 5> dQG = gq.second;
-              if (dolocalupdate) {
+              if (lu) {
                 dQG = Hm * gq.second * Hm.transpose();
               }
               if (!(dQG.cwiseAbs().maxCoeff() > 0.)) {
@@ -4189,6 +4289,12 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
         
       }
             
+      if (!valid && exportStage == 1) {
+        // the unscattered pass could not be completed: the fit stands, without a gradient
+        unscPassFailed(iiter);
+        continue;
+      }
+
       if (!valid) {
         break;
       }
@@ -4211,7 +4317,8 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
       // propagation/material model is re-evaluated at the new state), so only
       // a genuine chi2 blow-up triggers a halving.
       const double chisq0valNow = rfull.dot(Vinvsparse * rfull);
-      if (stepBacktracking_ && iiter >= stepBacktrackFromIter_ && std::isfinite(chisq0valPrev) &&
+      if (exportStage == 0 &&
+          stepBacktracking_ && iiter >= stepBacktrackFromIter_ && std::isfinite(chisq0valPrev) &&
           nChi2Bt < maxChi2Backtrack_ && nChi2BtTotal < maxChi2Backtrack_ * niters) {
         const double thresh = chisq0valPrev + armijoC_ * predDecrPrev +
                               armijoSlack_ * std::max(1., std::abs(chisq0valPrev));
@@ -4249,6 +4356,10 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
 
       
       Cinvd.compute(Fsparse.transpose()*VinvF);
+      if (exportStage == 1 && Cinvd.info() != Eigen::Success) {
+        unscPassFailed(iiter);
+        continue;
+      }
 
 
       // randomize residuals given covariance matrix
@@ -4319,6 +4430,11 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
 
       // Fail fast on a non-finite update (drained/runaway propagation leg
       // or singular normal matrix) instead of leaking NaN into the state.
+      if (!dxfree.allFinite() && exportStage == 1) {
+        // the unscattered system could not be solved: the fit stands, without a gradient
+        unscPassFailed(iiter);
+        continue;
+      }
       if (!dxfree.allFinite()) {
         std::cout << "Abort: non-finite parameter update from solve!"
                   << " iiter = " << iiter
@@ -4327,6 +4443,39 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
         ++fitFailNaN_;
         valid = false;
         break;
+      }
+
+      if (exportStage == 1) {
+        // The unscattered system at the converged reference is built and solved. Its
+        // gradient and Hessian with respect to the global parameters, marginalised over
+        // the track states, are the exported ones: the same expressions and the same
+        // reduction to the distinct global indices (order of first appearance) as after
+        // the loop. Nothing of this solve is applied to the fit.
+        std::unordered_map<unsigned int, unsigned int> idxmapunsc;
+        idxmapunsc.reserve(npars);
+        for (unsigned int idx : globalidxv) {
+          idxmapunsc.emplace(idx, idxmapunsc.size());
+        }
+        nparsUnsc = idxmapunsc.size();
+        MatrixXd Junsc = MatrixXd::Zero(ncons, nparsUnsc);
+        for (unsigned int i = 0; i < npars; ++i) {
+          Junsc.col(idxmapunsc.at(globalidxv[i])) += Jfull.col(i);
+        }
+        const SparseMatrix<double> Jsparseunsc = Junsc.sparseView();
+        const SparseMatrix<double> FtVinvunsc = VinvF.transpose();
+        const SparseMatrix<double> Rsparseunsc = Vinvsparse - VinvF*Cinvd.solve(FtVinvunsc);
+        const MatrixXd Runsc = Rsparseunsc;
+        const VectorXd Rrunsc = Vinvsparse*(rfull + Fsparse*dxfree);
+        gradUnsc = 2.*Jsparseunsc.transpose()*Rrunsc;
+        hessUnsc = 2.*Jsparseunsc.transpose()*Runsc*Jsparseunsc;
+        if (!gradUnsc.allFinite() || !hessUnsc.allFinite()) {
+          unscPassFailed(iiter);
+          continue;
+        }
+
+        // Back to the last regular iteration, which is redone.
+        redoLastIteration(iiter);
+        continue;
       }
 
       dxfull = VectorXd::Zero(nstateparms);
@@ -4552,7 +4701,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
 
       // Per-iteration trajectory record (pushed before the convergence
       // break so the break-triggering iteration is included).
-      if (debugPerIterDump_) {
+      if (debugPerIterDump_ && exportStage != 2) {
         chisqval_iter.push_back(static_cast<double>(chisqval));
         edmval_iter.push_back(static_cast<double>(edmval));
         edmvalref_iter.push_back(static_cast<double>(edmvalref));
@@ -4578,16 +4727,42 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
       }
 
       
-      if (iiter > 0 && dolocalupdate && edmval < edmConvergence_) {
+      if (exportStage == 2) {
+        // the last regular iteration has been redone after the unscattered pass
         break;
       }
-      else if (iiter > 0 && !dolocalupdate && edmvalref < edmConvergence_) {
+
+      const bool converged = iiter > 0 && (lu ? edmval < edmConvergence_ : edmvalref < edmConvergence_);
+
+      if (dounscexport && iiter > 0 && (converged || iiter + 1 >= niters)) {
+        // Last regular iteration. Next: one unscattered pass from the converged reference
+        // (the reference update at the top of the pass applies this iteration's step),
+        // then this iteration again from what it started with.
+        redoIter = iiter;
+        redoRefFts = refFtsSnap;
+        redoLayerStates = layerStatesSnap;
+        redoDxfull = dxfullTop;
+        redoCovfull = covfullTop;
+        redoCgfRprev = cgfRprevTop;
+        redoChisqvalold = chisqvaloldTop;
+        redoNChargeFlipProtect = nChargeFlipProtectTop;
+        unscFailProp = fitFailProp_;
+        unscFailHitUpdate = fitFailHitUpdate_;
+        unscFailNaN = fitFailNaN_;
+        exportStage = 1;
+        continue;
+      }
+
+      if (converged) {
         break;
       }
     
     }
     
     if (!valid) {
+      if (exportStage != 0) {
+        ++fitFailUnscExport_;
+      }
       // this hypothesis failed to converge; caller decides what to keep
       return {false, std::numeric_limits<double>::max()};
     }
@@ -4718,6 +4893,28 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
     
     grad = 2.*Jsparse.transpose()*Rr;
     hess = 2.*Jsparse.transpose()*R*Jsparse;
+
+    unscExportStatus = 0;
+    if (exportStage == 2 && unscFailed) {
+      // unscatteredExport, pass not completed: no information for the global fit
+      grad.setZero();
+      hess.setZero();
+      unscExportStatus = 2;
+      ++fitFailUnscExport_;
+    }
+    else if (exportStage == 2) {
+      // unscatteredExport: the gradient and Hessian of the unscattered pass replace those
+      // of the localUpdate system; everything else below stays with the localUpdate fit
+      if (nparsUnsc != nparsfinal) {
+        throw cms::Exception("LogicError")
+            << "ResidualGlobalCorrectionMakerG4e: unscattered export pass has " << nparsUnsc
+            << " global parameters, the fit " << nparsfinal;
+      }
+      grad = gradUnsc;
+      hess = hessUnsc;
+      unscExportStatus = 1;
+      ++fitUnscExport_;
+    }
     
     
     dxdparms = MatrixXd::Zero(nparsfinal, nstateparms);

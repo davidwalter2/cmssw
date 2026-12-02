@@ -916,6 +916,12 @@ ResidualGlobalCorrectionMakerNTrackG4e::ResidualGlobalCorrectionMakerNTrackG4e(
     throw cms::Exception("Configuration")
         << "gradsPass must be allcons|subcons|free, got '" << gradsPass_ << "'";
   }
+  // The gradient/Hessian export from an unscattered pass exists in the single-track and the
+  // two-track makers only; refuse rather than silently export the localUpdate gradient.
+  if (unscatteredExport_) {
+    throw cms::Exception("Configuration")
+        << "ResidualGlobalCorrectionMakerNTrackG4e: unscatteredExport is not implemented in this maker";
+  }
   if ((gradsPass_ == "allcons" || gradsPass_ == "subcons") && !doMassConstraint_) {
     throw cms::Exception("Configuration")
         << "gradsPass='" << gradsPass_ << "' requires doMassConstraint=True";

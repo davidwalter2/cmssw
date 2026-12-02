@@ -809,6 +809,28 @@ protected:
   // propagated state. Default false.
   bool localUpdate_ = false;
 
+  // Global-parameter gradient and Hessian from an unscattered pass (localUpdate only).
+  // With localUpdate the exported gradient and Hessian are built from Jacobians evaluated
+  // at the fitted layer states. Those carry the fitted kinks, which are correlated with
+  // the residuals they multiply, and the global fit is biased (endcap z expansion).
+  // With unscatteredExport the fit still converges with localUpdate and every fit output
+  // (reference parameters, covariance, jacrefv, chi2, per-hit quantities) is that of the
+  // localUpdate fit; only the gradient and Hessian are taken from one extra pass in which
+  // the track is re-propagated unscattered from the converged reference, i.e. from the
+  // linear system that localUpdate = false builds there, marginalised over the track
+  // states. Cost: two more propagation passes per track (the unscattered pass, then the
+  // converged iteration redone to restore the localUpdate system). No effect without
+  // localUpdate or when no gradients are written. Default false.
+  //
+  // If the unscattered pass cannot be completed (typically a leg that no longer reaches
+  // its module without the fitted kinks) the fit stands and its gradient and Hessian are
+  // written as ZERO, i.e. the fit carries no information for the global fit. The tree
+  // branch unscExportStatus (written with the option on) tells the cases apart:
+  // 0 = not applicable, 1 = gradient and Hessian from the unscattered pass, 2 = the
+  // unscattered pass failed, gradient and Hessian zero.
+  bool unscatteredExport_ = false;
+  int unscExportStatus = 0;
+
   // Numerical-FD closure (debug only; one-shot per job).
   bool runFDClosure_ = false;
   double epsilonFDClosure_ = 1e-4;

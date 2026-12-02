@@ -410,6 +410,8 @@ ResidualGlobalCorrectionMakerBase::ResidualGlobalCorrectionMakerBase(const edm::
 
   localUpdate_ = iConfig.existsAs<bool>("localUpdate")
       ? iConfig.getParameter<bool>("localUpdate") : false;
+  unscatteredExport_ = iConfig.existsAs<bool>("unscatteredExport")
+      ? iConfig.getParameter<bool>("unscatteredExport") : false;
 
   // Numerical-FD closure flags (debug; both makers honour them).
   runFDClosure_ = iConfig.existsAs<bool>("runFDClosure")
@@ -895,6 +897,9 @@ void ResidualGlobalCorrectionMakerBase::beginStream(edm::StreamID streamid)
     
     if (fillGrads_ || fillGradsFactored_) {
       tree->Branch("gradv", gradv.data(), "gradv[nParms]/F", basketSize);
+      if (unscatteredExport_) {
+        tree->Branch("unscExportStatus", &unscExportStatus);
+      }
 
       tree->Branch("gradmax", &gradmax);
       tree->Branch("hessmax", &hessmax);
