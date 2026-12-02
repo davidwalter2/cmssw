@@ -3058,7 +3058,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
                 } else {
                   bool clamped = false;
                   psiz = cvhcgf::scoreAt(cgfb, z, &clamped);
-                  if (clamped) {
+                  if (exportStage == 0 && clamped) {
                     ++nCgfClamp_;
                   }
                 }
@@ -3081,8 +3081,10 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
                 // `CgfRecentreDamping` is that scale; 1.0 applies the
                 // re-centring undamped.
                 dx0[0] = cvhcgf::cgfRecentreDamping() * csig * cgfb.invFisher * dscore;
-                ++nCgfRecentre_;
-                if (getenv("CVH_CGF_QOP_DEBUG") != nullptr) {
+                if (exportStage == 0) {
+                  ++nCgfRecentre_;
+                }
+                if (exportStage == 0 && getenv("CVH_CGF_QOP_DEBUG") != nullptr) {
                   static int ndbg = 0;
                   if (ndbg < 40 && rprev != 0.) {
                     ++ndbg;
@@ -4546,7 +4548,7 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
           // else: benign same-sign step, or a high-p (ambiguous) charge flip
           // with far-side p >= pFloor -> allowed unchanged
         }
-        if (qopref != 0. && dqop != 0. && qopupd * qopref <= 0. && stepscale >= 1.) {
+        if (exportStage == 0 && qopref != 0. && dqop != 0. && qopupd * qopref <= 0. && stepscale >= 1.) {
           ++fitChargeFlipAllowed_;
         }
         if (stepscale < 1.) {
@@ -4554,18 +4556,20 @@ void ResidualGlobalCorrectionMakerG4e::produce(edm::Event &iEvent, const edm::Ev
           dxfree *= stepscale;
           dxfull *= stepscale;
           stepScaleApplied *= stepscale;
-          ++stepClampEvents_;
-          if (!stepClampedThisFit) {
-            stepClampedThisFit = true;
-            ++fitStepClamped_;
-          }
-          if (stepPrints_ < stepPrintLimit_) {
-            ++stepPrints_;
-            std::cout << "GN step clamped: iiter = " << iiter
-                      << " qopref = " << qopref << " dqop = " << dqop
-                      << " scale = " << stepscale
-                      << " seed(q,pt,eta)=(" << track.charge() << "," << track.pt() << "," << track.eta() << ")"
-                      << std::endl;
+          if (exportStage == 0) {
+            ++stepClampEvents_;
+            if (!stepClampedThisFit) {
+              stepClampedThisFit = true;
+              ++fitStepClamped_;
+            }
+            if (stepPrints_ < stepPrintLimit_) {
+              ++stepPrints_;
+              std::cout << "GN step clamped: iiter = " << iiter
+                        << " qopref = " << qopref << " dqop = " << dqop
+                        << " scale = " << stepscale
+                        << " seed(q,pt,eta)=(" << track.charge() << "," << track.pt() << "," << track.eta() << ")"
+                        << std::endl;
+            }
           }
         }
       }

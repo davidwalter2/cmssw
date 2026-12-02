@@ -2632,7 +2632,7 @@ void ResidualGlobalCorrectionMakerTwoTrackG4e::produce(edm::Event &iEvent, const
         // which changes its last bits. The unscattered pass then starts from the starting
         // reference itself, which makes its gradient and Hessian bit-identical to those of
         // localUpdate = false.
-        const std::array<Matrix<double, 7, 1>, 2> refftsarrStart = refftsarr;
+        std::array<Matrix<double, 7, 1>, 2> refftsarrStart = refftsarr;
         bool refMoved = false;
         // back to the last regular iteration: restore what it started from; the loop ++
         // then redoes iteration redoIter
@@ -4190,9 +4190,6 @@ void ResidualGlobalCorrectionMakerTwoTrackG4e::produce(edm::Event &iEvent, const
                     const unsigned int xglobalidx = detidparms.at(std::make_pair(iidx, ialigndetid));
                     globalidxv[nparsBfield + nparsEloss + alignmentparmidx] = xglobalidx;
                     alignmentparmidx++;
-                    if (alphaidxs[idim]==0) {
-                      hitidxv.push_back(xglobalidx);
-                    }
                   }
 
                   // Pixel pathological-hit class corrections (parmtypes
@@ -4272,6 +4269,7 @@ void ResidualGlobalCorrectionMakerTwoTrackG4e::produce(edm::Event &iEvent, const
               // end-of-range daughter: inflate its seed momentum and let the
               // hits pull it back down
               refftsarr[retryFailId].segment<3>(3) *= 1.25;
+              refftsarrStart = refftsarr;  // frozen-reference export uses the recovered seed
               ++nSeedInflations;
               ++fitSeedInflated_;
               // unsigned wrap: ++ brings iiter back to 0
@@ -4632,19 +4630,21 @@ void ResidualGlobalCorrectionMakerTwoTrackG4e::produce(edm::Event &iEvent, const
               dxfree *= stepscale;
               dxfull *= stepscale;
               stepScaleApplied *= stepscale;
-              ++stepClampEvents_;
-              if (!stepClampedThisFit) {
-                stepClampedThisFit = true;
-                ++fitStepClamped_;
-              }
-              if (stepPrints_ < stepPrintLimit_) {
-                ++stepPrints_;
-                std::cout << "GN step clamped (two-track): icons = " << icons
-                          << " iiter = " << iiter << " scale = " << stepscale
-                          << " seed0(q,pt,eta)=(" << itrack->charge() << "," << itrack->pt()
-                          << "," << itrack->eta() << ")"
-                          << " seed1(q,pt,eta)=(" << jtrack->charge() << "," << jtrack->pt()
-                          << "," << jtrack->eta() << ")" << std::endl;
+              if (exportStage == 0) {
+                ++stepClampEvents_;
+                if (!stepClampedThisFit) {
+                  stepClampedThisFit = true;
+                  ++fitStepClamped_;
+                }
+                if (stepPrints_ < stepPrintLimit_) {
+                  ++stepPrints_;
+                  std::cout << "GN step clamped (two-track): icons = " << icons
+                            << " iiter = " << iiter << " scale = " << stepscale
+                            << " seed0(q,pt,eta)=(" << itrack->charge() << "," << itrack->pt()
+                            << "," << itrack->eta() << ")"
+                            << " seed1(q,pt,eta)=(" << jtrack->charge() << "," << jtrack->pt()
+                            << "," << jtrack->eta() << ")" << std::endl;
+                }
               }
             }
           }
